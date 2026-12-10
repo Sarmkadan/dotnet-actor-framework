@@ -43,6 +43,7 @@ public class BoundedMailbox : IMailbox
     private readonly int _highWatermarkThreshold;
     private readonly ILogger<BoundedMailbox>? _logger;
     private int _droppedMessageCount;
+    private int _highWatermarkWarned; // 1 while a warning is outstanding; set/cleared with Interlocked
     private bool _disposed;
 
     /// <summary>
@@ -123,7 +124,22 @@ public class BoundedMailbox : IMailbox
             }
         };
 
-        _channel = Channel.CreateBounded<Envelope>(boundedChannelOptions);
+        // itemDropped fires for every message evicted by DropOldest/DropNewest, so overflow drops are counted
+        _channel = Channel.CreateBounded<Envelope>(boundedChannelOptions, OnItemDropped);
+    }
+
+    /// <summary>
+    /// Records a message evicted by the channel's overflow policy.
+    /// </summary>
+    /// <param name="envelope">The envelope that was evicted from the mailbox.</param>
+    private void OnItemDropped(Envelope envelope)
+    {
+        Interlocked.Increment(ref _droppedMessageCount);
+        _logger?.LogDebug(
+            "Dropped message {EnvelopeId} from mailbox for actor {ActorId} due to overflow policy {OverflowPolicy}",
+            envelope.EnvelopeId,
+            ActorId,
+            _overflowPolicy);
     }
 
     /// <summary>
@@ -162,9 +178,10 @@ public class BoundedMailbox : IMailbox
                 await _channel.Writer.WriteAsync(envelope);
             }
 
-            // Check if we've crossed the high watermark threshold and issue warning if needed
+            // Warn once per crossing of the high watermark threshold; re-armed in DequeueAsync
             var currentLoadFactor = GetLoadFactor();
-            if (currentLoadFactor >= _highWatermarkThreshold / PercentageDivisor && GetSize() > EmptyMailboxSize)
+            if (currentLoadFactor >= _highWatermarkThreshold / PercentageDivisor && GetSize() > EmptyMailboxSize
+                && Interlocked.CompareExchange(ref _highWatermarkWarned, 1, 0) == 0)
             {
                 _logger?.LogWarning(
                     "Mailbox for actor {ActorId} has reached high watermark: {CurrentLoadPercent}% full (threshold: {Threshold}%)",
@@ -185,7 +202,7 @@ public class BoundedMailbox : IMailbox
         }
         catch (Exception ex) when (ex is not MailboxFullException)
         {
-            _droppedMessageCount++;
+            Interlocked.Increment(ref _droppedMessageCount);
             _logger?.LogError(ex, "Failed to enqueue message to mailbox for actor {ActorId}", ActorId);
             return false;
         }
@@ -207,12 +224,11 @@ public class BoundedMailbox : IMailbox
         {
             if (_channel.Reader.TryRead(out var envelope))
             {
-                // Reset high watermark warning if load has dropped below threshold
+                // Re-arm the high watermark warning once load has dropped below threshold
                 var currentLoadFactor = GetLoadFactor();
                 if (currentLoadFactor < _highWatermarkThreshold / PercentageDivisor)
                 {
-                    // Note: We can't easily track state here, so warnings may re-occur
-                    // This is acceptable as it's just a diagnostic
+                    Interlocked.Exchange(ref _highWatermarkWarned, 0);
                 }
 
                 return envelope;
