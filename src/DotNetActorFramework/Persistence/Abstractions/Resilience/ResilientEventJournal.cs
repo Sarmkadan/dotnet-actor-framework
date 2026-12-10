@@ -23,7 +23,6 @@ public class ResilientEventJournal : IEventJournal
     private readonly ILogger<ResilientEventJournal>? _logger;
     private readonly ResilienceOptions _options;
     private readonly CircuitBreakerState _circuitBreaker;
-    private readonly Random _random = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ResilientEventJournal"/> class.
@@ -145,63 +144,72 @@ public class ResilientEventJournal : IEventJournal
         string operationName,
         params object?[] operationContext)
     {
-        if (_circuitBreaker.IsOpen)
+        if (!_circuitBreaker.TryAcquire(out var isProbe))
         {
             _logger?.LogWarning("Circuit breaker is open, failing fast for {OperationName} with context: {Context}",
                 operationName, string.Join(", ", operationContext));
             throw PersistenceUnavailableException.Create(
-                "Event journal persistence is unavailable. Circuit breaker is open after {FailureCount} consecutive failures. Try again later.",
+                "Event journal persistence is unavailable. Circuit breaker is open after {0} consecutive failures. Try again later.",
                 _circuitBreaker.ConsecutiveFailureCount);
         }
 
-        var attempt = 0;
-        var stopwatch = Stopwatch.StartNew();
-        Exception? lastException = null;
-
-        while (attempt < _options.MaxRetryAttempts)
-        {
-            attempt++;
-
-            try
-            {
-                await operation();
-                _circuitBreaker.RecordSuccess();
-                _logger?.LogDebug("Successfully executed {OperationName} after {Attempt} attempt(s)", operationName, attempt);
-                return;
-            }
-            catch (Exception ex) when (IsTransientException(ex))
-            {
-                lastException = ex;
-                _logger?.LogWarning(ex, "Transient failure on {OperationName} attempt {Attempt}/{MaxAttempts} with context: {Context}",
-                    operationName, attempt, _options.MaxRetryAttempts, string.Join(", ", operationContext));
-
-                if (attempt < _options.MaxRetryAttempts)
-                {
-                    var delay = CalculateBackoffDelay(attempt);
-                    await Task.Delay(delay);
-                }
-            }
-        }
-
-        // All retry attempts exhausted
-        _logger?.LogError(lastException, "All {MaxAttempts} retry attempts failed for {OperationName}", _options.MaxRetryAttempts, operationName);
-        _circuitBreaker.RecordFailure();
-
-        // Try one final attempt as fallback
         try
         {
-            await fallbackOperation();
-            _circuitBreaker.RecordSuccess();
-            _logger?.LogDebug("Fallback operation succeeded for {OperationName} after all retries failed", operationName);
-            return;
+            var attempt = 0;
+            var stopwatch = Stopwatch.StartNew();
+            Exception? lastException = null;
+
+            while (attempt < _options.MaxRetryAttempts)
+            {
+                attempt++;
+
+                try
+                {
+                    await operation();
+                    _circuitBreaker.RecordSuccess();
+                    _logger?.LogDebug("Successfully executed {OperationName} after {Attempt} attempt(s)", operationName, attempt);
+                    return;
+                }
+                catch (Exception ex) when (IsTransientException(ex))
+                {
+                    lastException = ex;
+                    _logger?.LogWarning(ex, "Transient failure on {OperationName} attempt {Attempt}/{MaxAttempts} with context: {Context}",
+                        operationName, attempt, _options.MaxRetryAttempts, string.Join(", ", operationContext));
+
+                    if (attempt < _options.MaxRetryAttempts)
+                    {
+                        var delay = CalculateBackoffDelay(attempt);
+                        await Task.Delay(delay);
+                    }
+                }
+            }
+
+            // All retry attempts exhausted
+            _logger?.LogError(lastException, "All {MaxAttempts} retry attempts failed for {OperationName}", _options.MaxRetryAttempts, operationName);
+
+            // Try one final attempt as fallback
+            try
+            {
+                await fallbackOperation();
+                _circuitBreaker.RecordSuccess();
+                _logger?.LogDebug("Fallback operation succeeded for {OperationName} after all retries failed", operationName);
+                return;
+            }
+            catch (Exception fallbackEx)
+            {
+                _logger?.LogError(fallbackEx, "Fallback operation also failed for {OperationName}", operationName);
+                _circuitBreaker.RecordFailure();
+                throw PersistenceUnavailableException.Create(fallbackEx,
+                    "Failed to persist events after {0} attempts with transient errors. Last error: {1}",
+                    _options.MaxRetryAttempts, lastException?.Message ?? "unknown");
+            }
         }
-        catch (Exception fallbackEx)
+        finally
         {
-            _logger?.LogError(fallbackEx, "Fallback operation also failed for {OperationName}", operationName);
-            _circuitBreaker.RecordFailure();
-            throw PersistenceUnavailableException.Create(fallbackEx,
-                "Failed to persist events after {MaxAttempts} attempts with transient errors. Last error: {ErrorMessage}",
-                _options.MaxRetryAttempts, lastException?.Message ?? "unknown");
+            if (isProbe)
+            {
+                _circuitBreaker.ReleaseProbe();
+            }
         }
     }
 
@@ -211,72 +219,81 @@ public class ResilientEventJournal : IEventJournal
         string operationName,
         params object?[] operationContext)
     {
-        if (_circuitBreaker.IsOpen)
+        if (!_circuitBreaker.TryAcquire(out var isProbe))
         {
             _logger?.LogWarning("Circuit breaker is open, failing fast for {OperationName} with context: {Context}",
                 operationName, string.Join(", ", operationContext));
             throw PersistenceUnavailableException.Create(
-                "Event journal persistence is unavailable. Circuit breaker is open after {FailureCount} consecutive failures. Try again later.",
+                "Event journal persistence is unavailable. Circuit breaker is open after {0} consecutive failures. Try again later.",
                 _circuitBreaker.ConsecutiveFailureCount);
         }
 
-        var attempt = 0;
-        var stopwatch = Stopwatch.StartNew();
-        Exception? lastException = null;
-
-        while (attempt < _options.MaxRetryAttempts)
-        {
-            attempt++;
-
-            try
-            {
-                var result = await operation();
-                _circuitBreaker.RecordSuccess();
-                _logger?.LogDebug("Successfully executed {OperationName} after {Attempt} attempt(s)", operationName, attempt);
-                return result;
-            }
-            catch (Exception ex) when (IsTransientException(ex))
-            {
-                lastException = ex;
-                _logger?.LogWarning(ex, "Transient failure on {OperationName} attempt {Attempt}/{MaxAttempts} with context: {Context}",
-                    operationName, attempt, _options.MaxRetryAttempts, string.Join(", ", operationContext));
-
-                if (attempt < _options.MaxRetryAttempts)
-                {
-                    var delay = CalculateBackoffDelay(attempt);
-                    await Task.Delay(delay);
-                }
-            }
-        }
-
-        // All retry attempts exhausted
-        _logger?.LogError(lastException, "All {MaxAttempts} retry attempts failed for {OperationName}", _options.MaxRetryAttempts, operationName);
-        _circuitBreaker.RecordFailure();
-
-        // Try one final attempt as fallback
         try
         {
-            var result = await fallbackOperation();
-            _circuitBreaker.RecordSuccess();
-            _logger?.LogDebug("Fallback operation succeeded for {OperationName} after all retries failed", operationName);
-            return result;
+            var attempt = 0;
+            var stopwatch = Stopwatch.StartNew();
+            Exception? lastException = null;
+
+            while (attempt < _options.MaxRetryAttempts)
+            {
+                attempt++;
+
+                try
+                {
+                    var result = await operation();
+                    _circuitBreaker.RecordSuccess();
+                    _logger?.LogDebug("Successfully executed {OperationName} after {Attempt} attempt(s)", operationName, attempt);
+                    return result;
+                }
+                catch (Exception ex) when (IsTransientException(ex))
+                {
+                    lastException = ex;
+                    _logger?.LogWarning(ex, "Transient failure on {OperationName} attempt {Attempt}/{MaxAttempts} with context: {Context}",
+                        operationName, attempt, _options.MaxRetryAttempts, string.Join(", ", operationContext));
+
+                    if (attempt < _options.MaxRetryAttempts)
+                    {
+                        var delay = CalculateBackoffDelay(attempt);
+                        await Task.Delay(delay);
+                    }
+                }
+            }
+
+            // All retry attempts exhausted
+            _logger?.LogError(lastException, "All {MaxAttempts} retry attempts failed for {OperationName}", _options.MaxRetryAttempts, operationName);
+
+            // Try one final attempt as fallback
+            try
+            {
+                var result = await fallbackOperation();
+                _circuitBreaker.RecordSuccess();
+                _logger?.LogDebug("Fallback operation succeeded for {OperationName} after all retries failed", operationName);
+                return result;
+            }
+            catch (Exception fallbackEx)
+            {
+                _logger?.LogError(fallbackEx, "Fallback operation also failed for {OperationName}", operationName);
+                _circuitBreaker.RecordFailure();
+                throw PersistenceUnavailableException.Create(fallbackEx,
+                    "Failed to read events after {0} attempts with transient errors. Last error: {1}",
+                    _options.MaxRetryAttempts, lastException?.Message ?? "unknown");
+            }
         }
-        catch (Exception fallbackEx)
+        finally
         {
-            _logger?.LogError(fallbackEx, "Fallback operation also failed for {OperationName}", operationName);
-            _circuitBreaker.RecordFailure();
-            throw PersistenceUnavailableException.Create(fallbackEx,
-                "Failed to read events after {MaxAttempts} attempts with transient errors. Last error: {ErrorMessage}",
-                _options.MaxRetryAttempts, lastException?.Message ?? "unknown");
+            if (isProbe)
+            {
+                _circuitBreaker.ReleaseProbe();
+            }
         }
     }
 
     private bool IsTransientException(Exception ex)
     {
-        // Check for common transient failure patterns
+        // Check for common transient failure patterns. Cancellation is never transient:
+        // OperationCanceledException means the caller gave up, so it must not be retried.
         return ex is PersistenceUnavailableException
             || ex is TimeoutException
-            || ex is OperationCanceledException
             || ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase)
             || ex.Message.Contains("unavailable", StringComparison.OrdinalIgnoreCase)
             || ex.Message.Contains("connection", StringComparison.OrdinalIgnoreCase)
@@ -292,10 +309,17 @@ public class ResilientEventJournal : IEventJournal
         ));
 
         // Add jitter to prevent thundering herd
-        var jitter = TimeSpan.FromMilliseconds(_random.Next(0, (int)baseDelay.TotalMilliseconds / 2));
+        var jitter = TimeSpan.FromMilliseconds(Random.Shared.Next(0, (int)baseDelay.TotalMilliseconds / 2));
         var totalDelay = baseDelay + jitter;
 
         return totalDelay;
+    }
+
+    private enum CircuitState
+    {
+        Closed,
+        Open,
+        HalfOpen
     }
 
     private class CircuitBreakerState
@@ -304,6 +328,8 @@ public class ResilientEventJournal : IEventJournal
         private readonly TimeSpan _cooldownPeriod;
         private int _consecutiveFailureCount;
         private DateTime? _lastFailureTime;
+        private CircuitState _state = CircuitState.Closed;
+        private bool _probeInFlight;
         private readonly object _lock = new();
 
         /// <summary>
@@ -323,31 +349,46 @@ public class ResilientEventJournal : IEventJournal
         public int ConsecutiveFailureCount => _consecutiveFailureCount;
 
         /// <summary>
-        /// Gets a value indicating whether the circuit is open and calls should fail fast.
+        /// Decides whether a call may proceed. While open, every call is rejected. Once the cooldown has elapsed
+        /// the circuit becomes half-open and admits exactly one probe call until it succeeds or fails.
         /// </summary>
-        public bool IsOpen
+        /// <param name="isProbe">True when the admitted call is the half-open probe; the caller must then end it
+        /// with <see cref="RecordSuccess"/>, <see cref="RecordFailure"/> or <see cref="ReleaseProbe"/>.</param>
+        /// <returns>True if the call may proceed; otherwise false.</returns>
+        public bool TryAcquire(out bool isProbe)
         {
-            get
+            lock (_lock)
             {
-                lock (_lock)
+                isProbe = false;
+
+                if (_state == CircuitState.Closed)
                 {
-                    if (_consecutiveFailureCount < _failureThreshold)
+                    return true;
+                }
+
+                if (_state == CircuitState.Open)
+                {
+                    if (_lastFailureTime is not { } failedAt || DateTime.UtcNow - failedAt < _cooldownPeriod)
                     {
                         return false;
                     }
 
-                    if (_lastFailureTime == null)
-                    {
-                        return true;
-                    }
-
-                    return DateTime.UtcNow - _lastFailureTime < _cooldownPeriod;
+                    _state = CircuitState.HalfOpen;
                 }
+
+                if (_probeInFlight)
+                {
+                    return false;
+                }
+
+                _probeInFlight = true;
+                isProbe = true;
+                return true;
             }
         }
 
         /// <summary>
-        /// Resets the failure count and clears the last failure time after a successful call.
+        /// Closes the circuit and resets the failure count after a successful call.
         /// </summary>
         public void RecordSuccess()
         {
@@ -355,11 +396,14 @@ public class ResilientEventJournal : IEventJournal
             {
                 _consecutiveFailureCount = 0;
                 _lastFailureTime = null;
+                _state = CircuitState.Closed;
+                _probeInFlight = false;
             }
         }
 
         /// <summary>
-        /// Increments the consecutive failure count and records the time of the failure.
+        /// Increments the consecutive failure count and records the time of the failure. Opens the circuit when the
+        /// threshold is reached or when the half-open probe fails.
         /// </summary>
         public void RecordFailure()
         {
@@ -367,6 +411,27 @@ public class ResilientEventJournal : IEventJournal
             {
                 _consecutiveFailureCount++;
                 _lastFailureTime = DateTime.UtcNow;
+                _probeInFlight = false;
+
+                if (_state == CircuitState.HalfOpen || _consecutiveFailureCount >= _failureThreshold)
+                {
+                    _state = CircuitState.Open;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Frees the half-open probe slot when the probe ended without a recorded outcome (for example, the caller
+        /// cancelled), so that the next call can probe. Has no effect outside the half-open state.
+        /// </summary>
+        public void ReleaseProbe()
+        {
+            lock (_lock)
+            {
+                if (_state == CircuitState.HalfOpen)
+                {
+                    _probeInFlight = false;
+                }
             }
         }
     }
