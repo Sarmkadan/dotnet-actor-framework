@@ -95,10 +95,12 @@ public static class AskExtensions
 
         try
         {
-            if (sender is null)
-                await dispatcher.SendAsync(recipient, message).ConfigureAwait(false);
-            else
-                await dispatcher.SendAsync(sender, recipient, message).ConfigureAwait(false);
+            // The send can block on a full mailbox (Wait policy) or retry with backoff, so it is bounded
+            // by the same timeout and caller token as the reply wait.
+            var send = sender is null
+                ? dispatcher.SendAsync(recipient, message)
+                : dispatcher.SendAsync(sender, recipient, message);
+            await send.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
 
             var reply = await completionSource.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
 
@@ -115,7 +117,7 @@ public static class AskExtensions
                 _ => throw new InvalidCastException($"Unexpected reply type '{reply.GetType().Name}' for ask of '{typeof(TRequest).Name}'.")
             };
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new AskTimeoutException(recipient.Path.ToString(), typeof(TRequest), timeout);
         }
