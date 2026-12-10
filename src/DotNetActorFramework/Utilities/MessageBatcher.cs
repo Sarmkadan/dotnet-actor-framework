@@ -289,10 +289,10 @@ public class MessageThrottler
 /// </summary>
 public class MessageDeduplicator
 {
-    private readonly HashSet<Guid> _processedIds = [];
+    private readonly Dictionary<Guid, DateTime> _registrations = [];
+    private readonly Queue<(Guid id, DateTime timestamp)> _registrationOrder = new();
     private readonly int _maxCapacity;
     private readonly TimeSpan _deduplicationWindow;
-    private readonly List<(Guid id, DateTime timestamp)> _timestampedIds = [];
     private readonly object _lockObject = new();
 
     /// <summary>
@@ -321,42 +321,39 @@ public class MessageDeduplicator
         lock (_lockObject)
         {
             // Clean up entries that have left the deduplication window.
-            // _timestampedIds is ordered by insertion time, so expired entries form a prefix.
+            // _registrationOrder is ordered by registration time, so expired entries form a prefix.
             var cutoff = DateTime.UtcNow - _deduplicationWindow;
-            var expiredCount = 0;
-            while (expiredCount < _timestampedIds.Count && _timestampedIds[expiredCount].timestamp < cutoff)
+            while (_registrationOrder.Count > 0 && _registrationOrder.Peek().timestamp < cutoff)
             {
-                _processedIds.Remove(_timestampedIds[expiredCount].id);
-                expiredCount++;
+                var (id, timestamp) = _registrationOrder.Dequeue();
+                RemoveIfLatest(id, timestamp);
             }
 
-            if (expiredCount > 0)
-                _timestampedIds.RemoveRange(0, expiredCount);
-
-            return _processedIds.Contains(messageId);
+            return _registrations.ContainsKey(messageId);
         }
     }
 
     /// <summary>
     /// Registers a message as processed.
+    /// Registering an ID that is already present refreshes its deduplication window without evicting other IDs.
     /// </summary>
     public void RegisterMessage(Guid messageId)
     {
         lock (_lockObject)
         {
-            if (_processedIds.Count >= _maxCapacity)
+            if (!_registrations.ContainsKey(messageId))
             {
-                // Remove oldest entry
-                if (_timestampedIds.Count > 0)
+                // Evict the oldest registrations until there is room for the new ID
+                while (_registrations.Count >= _maxCapacity && _registrationOrder.Count > 0)
                 {
-                    var oldest = _timestampedIds[0];
-                    _timestampedIds.RemoveAt(0);
-                    _processedIds.Remove(oldest.id);
+                    var (id, timestamp) = _registrationOrder.Dequeue();
+                    RemoveIfLatest(id, timestamp);
                 }
             }
 
-            _processedIds.Add(messageId);
-            _timestampedIds.Add((messageId, DateTime.UtcNow));
+            var now = DateTime.UtcNow;
+            _registrations[messageId] = now;
+            _registrationOrder.Enqueue((messageId, now));
         }
     }
 
@@ -367,8 +364,18 @@ public class MessageDeduplicator
     {
         lock (_lockObject)
         {
-            _processedIds.Clear();
-            _timestampedIds.Clear();
+            _registrations.Clear();
+            _registrationOrder.Clear();
         }
+    }
+
+    /// <summary>
+    /// Removes an ID only when the queued registration is its latest one. A queue entry whose timestamp
+    /// no longer matches the dictionary belongs to an earlier registration that has been superseded.
+    /// </summary>
+    private void RemoveIfLatest(Guid id, DateTime timestamp)
+    {
+        if (_registrations.TryGetValue(id, out var latest) && latest == timestamp)
+            _registrations.Remove(id);
     }
 }

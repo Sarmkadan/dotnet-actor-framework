@@ -192,4 +192,96 @@ public class MessageDeduplicatorTests
         deduplicator.IsDuplicate(id1).Should().BeFalse();
         deduplicator.IsDuplicate(id2).Should().BeFalse();
     }
+
+    /// <summary>
+    /// Verifies that re-registering an ID keeps it a duplicate after its first registration leaves the window.
+    /// </summary>
+    [Fact]
+    public async Task IsDuplicate_AfterReRegisterPastFirstExpiry_StillReturnsTrue()
+    {
+        // Arrange
+        var window = TimeSpan.FromSeconds(1);
+        var deduplicator = new MessageDeduplicator(maxCapacity: 10, deduplicationWindow: window);
+        var id = Guid.NewGuid();
+        deduplicator.RegisterMessage(id);
+        await Task.Delay(TimeSpan.FromMilliseconds(600));
+        deduplicator.RegisterMessage(id);
+
+        // Act: the first registration has expired, the second is still inside the window
+        await Task.Delay(TimeSpan.FromMilliseconds(600));
+
+        // Assert
+        deduplicator.IsDuplicate(id).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that registering past the capacity limit evicts the oldest ID and keeps the newer ones.
+    /// </summary>
+    [Fact]
+    public void RegisterMessage_WhenCapacityReached_EvictsOldestId()
+    {
+        // Arrange
+        var deduplicator = new MessageDeduplicator(maxCapacity: 2, deduplicationWindow: TimeSpan.FromMinutes(1));
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var third = Guid.NewGuid();
+        deduplicator.RegisterMessage(first);
+        deduplicator.RegisterMessage(second);
+
+        // Act
+        deduplicator.RegisterMessage(third);
+
+        // Assert
+        deduplicator.IsDuplicate(first).Should().BeFalse();
+        deduplicator.IsDuplicate(second).Should().BeTrue();
+        deduplicator.IsDuplicate(third).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that re-registering an existing ID at capacity does not evict any other ID.
+    /// </summary>
+    [Fact]
+    public void RegisterMessage_ExistingIdAtCapacity_DoesNotEvictOtherIds()
+    {
+        // Arrange
+        var deduplicator = new MessageDeduplicator(maxCapacity: 2, deduplicationWindow: TimeSpan.FromMinutes(1));
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        deduplicator.RegisterMessage(first);
+        deduplicator.RegisterMessage(second);
+
+        // Act
+        deduplicator.RegisterMessage(second);
+
+        // Assert
+        deduplicator.IsDuplicate(first).Should().BeTrue();
+        deduplicator.IsDuplicate(second).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that Clear empties the store so that its full capacity is available again.
+    /// </summary>
+    [Fact]
+    public void Clear_AfterCapacityReached_AllowsRefillWithoutEviction()
+    {
+        // Arrange
+        var deduplicator = new MessageDeduplicator(maxCapacity: 2, deduplicationWindow: TimeSpan.FromMinutes(1));
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var third = Guid.NewGuid();
+        var fourth = Guid.NewGuid();
+        deduplicator.RegisterMessage(first);
+        deduplicator.RegisterMessage(second);
+
+        // Act
+        deduplicator.Clear();
+        deduplicator.RegisterMessage(third);
+        deduplicator.RegisterMessage(fourth);
+
+        // Assert
+        deduplicator.IsDuplicate(first).Should().BeFalse();
+        deduplicator.IsDuplicate(second).Should().BeFalse();
+        deduplicator.IsDuplicate(third).Should().BeTrue();
+        deduplicator.IsDuplicate(fourth).Should().BeTrue();
+    }
 }
