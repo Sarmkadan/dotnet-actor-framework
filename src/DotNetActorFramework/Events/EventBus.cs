@@ -4,6 +4,7 @@
 // =============================================================================
 
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 
 namespace DotNetActorFramework.Events;
 
@@ -147,32 +148,32 @@ public class EventBus
     /// Publishes an event to all subscribed handlers.
     /// Executes handlers asynchronously in parallel.
     /// </summary>
+    /// <remarks>
+    /// Every handler is invoked even when some of them fail, including handlers that throw
+    /// synchronously. If exactly one handler fails, its exception is rethrown unchanged
+    /// (its stack trace is preserved). If two or more fail, an <see cref="AggregateException"/>
+    /// containing all of them, in subscription order, is thrown.
+    /// </remarks>
+    /// <typeparam name="TEvent">The type of domain event to publish.</typeparam>
+    /// <param name="event">The event to publish.</param>
+    /// <exception cref="ArgumentNullException">
+    /// Thrown when <paramref name="event"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="AggregateException">
+    /// Thrown when more than one handler fails. <see cref="AggregateException.InnerExceptions"/>
+    /// contains every handler exception.
+    /// </exception>
     public async Task PublishAsync<TEvent>(TEvent @event) where TEvent : IDomainEvent
     {
         ArgumentNullException.ThrowIfNull(@event);
 
-        // Look up by the static type parameter so it matches the key used by Subscribe;
-        // handlers are stored as EventHandler<TEvent> and would otherwise be silently skipped.
-        var eventType = typeof(TEvent);
-        List<Delegate>? handlers = null;
+        var exceptions = await TryPublishAsync(@event);
 
-        lock (_lockObject)
-        {
-            if (_subscribers.TryGetValue(eventType, out var subs))
-            {
-                handlers = new List<Delegate>(subs);
-            }
-        }
+        if (exceptions.Count == 1)
+            ExceptionDispatchInfo.Throw(exceptions[0]);
 
-        if (handlers != null)
-        {
-            var tasks = handlers
-                .OfType<EventHandler<TEvent>>()
-                .Select(h => h(@event))
-                .ToList();
-
-            await Task.WhenAll(tasks);
-        }
+        if (exceptions.Count > 1)
+            throw new AggregateException(exceptions);
     }
 
     /// <summary>
@@ -194,6 +195,8 @@ public class EventBus
     {
         ArgumentNullException.ThrowIfNull(@event);
 
+        // Look up by the static type parameter so it matches the key used by Subscribe;
+        // handlers are stored as EventHandler<TEvent> and would otherwise be silently skipped.
         var eventType = typeof(TEvent);
         List<Delegate>? handlers = null;
 

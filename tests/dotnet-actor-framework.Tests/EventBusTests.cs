@@ -213,7 +213,71 @@ public class EventBusTests
         // Assert
         exception.And.Message.Should().Be("Handler 1 failed");
         handler1Called.Should().BeTrue();
-        handler2Called.Should().BeFalse(); // Task.WhenAll throws on first exception, so handler2 is not called
+        handler2Called.Should().BeTrue(); // Every handler runs even when an earlier one throws
+    }
+
+    /// <summary>
+    /// Tests that a handler which throws synchronously does not prevent later handlers from running.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_SynchronousHandlerThrows_ShouldStillInvokeLaterHandlers()
+    {
+        // Arrange
+        var eventBus = new EventBus();
+        var laterHandlerCalled = false;
+
+        global::DotNetActorFramework.Events.EventHandler<TestEvent> throwingHandler = (@event) =>
+            throw new InvalidOperationException("Synchronous failure");
+
+        global::DotNetActorFramework.Events.EventHandler<TestEvent> laterHandler = (@event) =>
+        {
+            laterHandlerCalled = true;
+            return Task.CompletedTask;
+        };
+
+        eventBus.Subscribe(throwingHandler);
+        eventBus.Subscribe(laterHandler);
+
+        var testEvent = new TestEvent();
+
+        // Act
+        Func<Task> act = async () => await eventBus.PublishAsync(testEvent);
+
+        // Assert
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("Synchronous failure");
+        laterHandlerCalled.Should().BeTrue("a synchronous throw must not stop later handlers");
+    }
+
+    /// <summary>
+    /// Tests that PublishAsync surfaces every handler exception when more than one handler fails.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_TwoHandlersFail_ShouldThrowAggregateExceptionWithBoth()
+    {
+        // Arrange
+        var eventBus = new EventBus();
+
+        global::DotNetActorFramework.Events.EventHandler<TestEvent> firstFailing = (@event) =>
+            throw new InvalidOperationException("First failure");
+
+        global::DotNetActorFramework.Events.EventHandler<TestEvent> secondFailing = async (@event) =>
+        {
+            await Task.Yield();
+            throw new InvalidOperationException("Second failure");
+        };
+
+        eventBus.Subscribe(firstFailing);
+        eventBus.Subscribe(secondFailing);
+
+        var testEvent = new TestEvent();
+
+        // Act
+        Func<Task> act = async () => await eventBus.PublishAsync(testEvent);
+
+        // Assert
+        var exception = await act.Should().ThrowAsync<AggregateException>();
+        exception.Which.InnerExceptions.Select(e => e.Message)
+            .Should().BeEquivalentTo(new[] { "First failure", "Second failure" });
     }
 
     /// <summary>
