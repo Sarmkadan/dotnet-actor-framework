@@ -49,7 +49,10 @@ public static class DependencyInjectionSetup
 
         // Register services
         services.AddSingleton<ActorRegistry>();
-        services.AddSingleton<MailboxService>(sp => new MailboxService(sp.GetRequiredService<ActorSystemOptions>()));
+        services.AddSingleton<MailboxService>(sp => new MailboxService(
+            sp.GetRequiredService<ActorSystemOptions>(),
+            null,
+            sp.GetService<ILoggerFactory>()));
         services.AddSingleton<MessageDispatcher>();
         services.AddSingleton<SupervisionService>();
 

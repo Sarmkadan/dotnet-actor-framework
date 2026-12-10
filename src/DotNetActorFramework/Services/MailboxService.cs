@@ -23,6 +23,7 @@ public class MailboxService
     private readonly ActorSystemOptions _options; // Storing options
     private readonly int _defaultCapacity;
     private readonly ILogger<MailboxService>? _logger;
+    private readonly ILoggerFactory? _loggerFactory;
 
     /// <summary>
     /// Protected parameterless constructor for testing/mocking.
@@ -37,12 +38,25 @@ public class MailboxService
     /// Initializes a new instance of the <see cref="MailboxService"/> class.
     /// </summary>
     /// <param name="options">The actor system options used to configure mailboxes.</param>
-    /// <param name="logger">Optional logger for mailbox diagnostics.</param>
+    /// <param name="logger">Optional logger for mailbox diagnostics. Mailboxes cannot use it directly; pass a factory to the overload that accepts <c>loggerFactory</c>.</param>
     /// <exception cref="ArgumentNullException">Thrown when options is null.</exception>
     public MailboxService(ActorSystemOptions options, ILogger<MailboxService>? logger = null) // Injected options
+        : this(options, logger, null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="MailboxService"/> class.
+    /// </summary>
+    /// <param name="options">The actor system options used to configure mailboxes.</param>
+    /// <param name="logger">Optional logger for mailbox diagnostics. Mailboxes cannot use it directly; pass a factory to <paramref name="loggerFactory"/>.</param>
+    /// <param name="loggerFactory">Optional factory used to create the typed loggers of the mailboxes this service creates. When null, those mailboxes log nothing.</param>
+    /// <exception cref="ArgumentNullException">Thrown when options is null.</exception>
+    public MailboxService(ActorSystemOptions options, ILogger<MailboxService>? logger, ILoggerFactory? loggerFactory)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger;
+        _loggerFactory = loggerFactory;
 
         _options.ToMailboxOptions().Validate();
 
@@ -87,7 +101,7 @@ public class MailboxService
                 mailboxOptions.Capacity,
                 mailboxOptions.OverflowPolicy,
                 mailboxOptions.HighWatermarkWarningThreshold,
-                _logger as ILogger<BoundedPriorityMailbox>);
+                _loggerFactory?.CreateLogger<BoundedPriorityMailbox>());
         }
         else
         {
@@ -96,7 +110,7 @@ public class MailboxService
                 mailboxOptions.Capacity,
                 mailboxOptions.OverflowPolicy,
                 mailboxOptions.HighWatermarkWarningThreshold,
-                _logger as ILogger<BoundedMailbox>);
+                _loggerFactory?.CreateLogger<BoundedMailbox>());
         }
 
         if (!_mailboxes.TryAdd(actorId, mailbox))
