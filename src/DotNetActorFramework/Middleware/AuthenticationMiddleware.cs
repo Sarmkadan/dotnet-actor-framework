@@ -3,6 +3,8 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Security.Cryptography;
+using System.Text;
 using DotNetActorFramework.Models;
 
 namespace DotNetActorFramework.Middleware;
@@ -21,6 +23,11 @@ namespace DotNetActorFramework.Middleware;
 ///   <item><see cref="WhitelistAuthenticationProvider"/> – allows only explicitly listed senders.</item>
 ///   <item><see cref="NoOpAuthenticationProvider"/> – allows all senders (testing/development).</item>
 /// </list>
+/// </para>
+/// <para>
+/// The sender identity passed to the provider is the sender's full <see cref="ActorPath.Path"/>
+/// (for example <c>/user/admin</c>), not its leaf name. Providers must therefore be configured
+/// with full paths; actors that share a leaf name under different parents are distinct senders.
 /// </para>
 /// <para>
 /// When authentication fails or the sender identity is absent, <see cref="InvokeAsync"/>
@@ -52,6 +59,17 @@ public class AuthenticationMiddleware : IActorMiddleware
     }
 
     /// <summary>
+    /// Throws when a sender identifier is not an absolute actor path. Sender identities are full
+    /// paths (<see cref="ActorPath.Path"/>), so a bare leaf name could never match a real sender.
+    /// </summary>
+    internal static void ValidateSenderPath(string senderId, string paramName)
+    {
+        if (string.IsNullOrEmpty(senderId) || senderId[0] != '/')
+            throw new ArgumentException(
+                "Sender must be a full actor path such as \"/user/name\"; bare names are not supported.", paramName);
+    }
+
+    /// <summary>
     /// Authenticates the envelope's sender before forwarding to the next pipeline stage.
     /// Returns <c>false</c> without calling <paramref name="next"/> when the sender is
     /// absent or authentication fails.
@@ -66,7 +84,7 @@ public class AuthenticationMiddleware : IActorMiddleware
             throw new ArgumentNullException(nameof(envelope));
 
         // Check if sender is authenticated
-        var senderId = envelope.Sender?.Path.Name;
+        var senderId = envelope.Sender?.Path.ToString();
         if (string.IsNullOrEmpty(senderId))
             return false; // No sender info
 
@@ -100,7 +118,7 @@ public interface IAuthenticationProvider
 /// </summary>
 public class TokenAuthenticationProvider : IAuthenticationProvider
 {
-    private readonly HashSet<string> _validTokens;
+    private readonly byte[][] _validTokens;
     private readonly Dictionary<string, string> _senderTokens = [];
     private readonly object _lockObject = new();
 
@@ -114,16 +132,26 @@ public class TokenAuthenticationProvider : IAuthenticationProvider
         if (validTokens == null || validTokens.Length == 0)
             throw new ArgumentException("At least one valid token must be provided.", nameof(validTokens));
 
-        _validTokens = new HashSet<string>(validTokens);
+        _validTokens = validTokens
+            .Where(token => !string.IsNullOrWhiteSpace(token))
+            .Select(token => Encoding.UTF8.GetBytes(token))
+            .ToArray();
     }
 
     /// <summary>
     /// Registers a sender with an authentication token.
     /// </summary>
+    /// <param name="senderId">The full actor path of the sender, for example <c>/user/admin</c>.
+    /// Bare names such as <c>admin</c> are rejected because they do not match any message sender.</param>
+    /// <param name="token">The token the sender presents; it must be one of the valid tokens.</param>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="senderId"/> or <paramref name="token"/> is empty,
+    /// or when <paramref name="senderId"/> is not an absolute actor path.</exception>
     public void RegisterSender(string senderId, string token)
     {
         if (string.IsNullOrWhiteSpace(senderId) || string.IsNullOrWhiteSpace(token))
             throw new ArgumentException("Sender ID and token cannot be empty.");
+
+        AuthenticationMiddleware.ValidateSenderPath(senderId, nameof(senderId));
 
         lock (_lockObject)
         {
@@ -144,7 +172,7 @@ public class TokenAuthenticationProvider : IAuthenticationProvider
         lock (_lockObject)
         {
             if (_senderTokens.TryGetValue(senderId, out var token))
-                return Task.FromResult(_validTokens.Contains(token));
+                return Task.FromResult(IsValidToken(token));
         }
 
         return Task.FromResult(false);
@@ -160,7 +188,20 @@ public class TokenAuthenticationProvider : IAuthenticationProvider
         if (string.IsNullOrWhiteSpace(token))
             return Task.FromResult(false);
 
-        return Task.FromResult(_validTokens.Contains(token));
+        return Task.FromResult(IsValidToken(token));
+    }
+
+    /// <summary>
+    /// Compares the token against every valid token in constant time over its UTF-8 bytes.
+    /// </summary>
+    private bool IsValidToken(string token)
+    {
+        var candidate = Encoding.UTF8.GetBytes(token);
+        var matched = false;
+        foreach (var valid in _validTokens)
+            matched |= CryptographicOperations.FixedTimeEquals(candidate, valid);
+
+        return matched;
     }
 }
 
@@ -176,12 +217,16 @@ public class WhitelistAuthenticationProvider : IAuthenticationProvider
     /// <summary>
     /// Initializes a new instance of <see cref="WhitelistAuthenticationProvider"/> with the allowed senders.
     /// </summary>
-    /// <param name="allowedSenders">The sender identifiers to allow. At least one must be provided.</param>
-    /// <exception cref="ArgumentException">Thrown when no senders are provided.</exception>
+    /// <param name="allowedSenders">The full actor paths to allow, for example <c>/user/admin</c>.
+    /// Bare names are rejected. At least one must be provided.</param>
+    /// <exception cref="ArgumentException">Thrown when no senders are provided, or when any entry is not an absolute actor path.</exception>
     public WhitelistAuthenticationProvider(params string[] allowedSenders)
     {
         if (allowedSenders == null || allowedSenders.Length == 0)
             throw new ArgumentException("At least one allowed sender must be provided.", nameof(allowedSenders));
+
+        foreach (var senderId in allowedSenders)
+            AuthenticationMiddleware.ValidateSenderPath(senderId, nameof(allowedSenders));
 
         _whitelist = new HashSet<string>(allowedSenders);
     }
@@ -189,10 +234,15 @@ public class WhitelistAuthenticationProvider : IAuthenticationProvider
     /// <summary>
     /// Adds a sender to the whitelist.
     /// </summary>
+    /// <param name="senderId">The full actor path of the sender, for example <c>/user/admin</c>.
+    /// Bare names such as <c>admin</c> are rejected because they do not match any message sender.</param>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="senderId"/> is empty or not an absolute actor path.</exception>
     public void AddSender(string senderId)
     {
         if (string.IsNullOrWhiteSpace(senderId))
             throw new ArgumentException("Sender ID cannot be empty.", nameof(senderId));
+
+        AuthenticationMiddleware.ValidateSenderPath(senderId, nameof(senderId));
 
         lock (_lockObject)
         {
