@@ -266,8 +266,8 @@ public class ActorCacheService
         if (pathString.Length > 260)
             throw new ArgumentException($"Actor path exceeds maximum length of 260. Actual length: {pathString.Length}.", nameof(path));
 
-        // Normalize to lowercase for case-insensitive caching
-        return pathString.ToLowerInvariant();
+        // Ordinal, case-sensitive key: matches ActorPath equality, so /user/Worker and /user/worker stay distinct.
+        return pathString;
     }
 
     private sealed record Entry(string Key, ActorRef ActorRef, DateTime CachedAtUtc);
