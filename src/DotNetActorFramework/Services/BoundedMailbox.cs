@@ -291,8 +291,9 @@ public class BoundedMailbox : IMailbox
 }
 
 /// <summary>
-/// A priority-based bounded mailbox implementation that uses Channel&lt;T&gt; with configurable overflow policies.
-/// Messages with higher priority values are processed before messages with lower priority values.
+/// A priority-based bounded mailbox with configurable overflow policies.
+/// Messages with a higher <see cref="Message.Priority"/> are dequeued first; messages with equal priority
+/// are dequeued in arrival order.
 /// </summary>
 public class BoundedPriorityMailbox : IMailbox
 {
@@ -314,11 +315,22 @@ public class BoundedPriorityMailbox : IMailbox
     /// <summary>The message count of an empty mailbox.</summary>
     private const int EmptyMailboxSize = 0;
 
-    private readonly Channel<PrioritizedEnvelope> _channel;
+    /// <summary>
+    /// Orders queued messages by descending priority, then by ascending arrival sequence (FIFO within a priority).
+    /// </summary>
+    private static readonly IComparer<(int Priority, long Sequence)> DequeueOrder =
+        Comparer<(int Priority, long Sequence)>.Create(static (a, b) =>
+            a.Priority != b.Priority ? b.Priority.CompareTo(a.Priority) : a.Sequence.CompareTo(b.Sequence));
+
+    private readonly object _sync = new();
     private readonly MailboxOverflowPolicy _overflowPolicy;
     private readonly int _capacity;
     private readonly int _highWatermarkThreshold;
     private readonly ILogger<BoundedPriorityMailbox>? _logger;
+    private readonly SemaphoreSlim _freeSlots;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private PriorityQueue<Envelope, (int Priority, long Sequence)> _queue = new(DequeueOrder);
+    private long _nextSequence;
     private int _droppedMessageCount;
     private bool _disposed;
 
@@ -350,7 +362,7 @@ public class BoundedPriorityMailbox : IMailbox
     /// <summary>
     /// Gets the number of messages that have been dropped due to overflow.
     /// </summary>
-    public int DroppedMessageCount => _droppedMessageCount;
+    public int DroppedMessageCount => Volatile.Read(ref _droppedMessageCount);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BoundedPriorityMailbox"/> class.
@@ -384,21 +396,8 @@ public class BoundedPriorityMailbox : IMailbox
         _highWatermarkThreshold = highWatermarkThreshold;
         _logger = logger;
 
-        // Create bounded channel with the specified overflow policy
-        // Note: Fail policy is handled manually in EnqueueAsync to throw MailboxFullException
-        var boundedChannelOptions = new BoundedChannelOptions(capacity)
-        {
-            FullMode = overflowPolicy switch
-            {
-                MailboxOverflowPolicy.DropNewest => BoundedChannelFullMode.DropNewest,
-                MailboxOverflowPolicy.DropOldest => BoundedChannelFullMode.DropOldest,
-                MailboxOverflowPolicy.Fail => BoundedChannelFullMode.Wait, // TryWrite returns false when full
-                MailboxOverflowPolicy.Wait => BoundedChannelFullMode.Wait,
-                _ => BoundedChannelFullMode.DropNewest // Default to DropNewest for unknown policies
-            }
-        };
-
-        _channel = Channel.CreateBounded<PrioritizedEnvelope>(boundedChannelOptions);
+        // One slot per message; only the Wait policy blocks on it, and every removal returns a slot
+        _freeSlots = new SemaphoreSlim(capacity, capacity);
     }
 
     /// <summary>
@@ -420,29 +419,57 @@ public class BoundedPriorityMailbox : IMailbox
 
         try
         {
-            // Create prioritized envelope (default priority is 0)
-            var prioritizedEnvelope = new PrioritizedEnvelope(envelope, envelope.Message.Priority);
+            if (_overflowPolicy == MailboxOverflowPolicy.Wait)
+            {
+                await WaitForFreeSlotAsync();
+            }
 
-            // For Fail policy, use TryWrite to atomically check capacity and enqueue
-            if (_overflowPolicy == MailboxOverflowPolicy.Fail)
+            bool accepted;
+            int size;
+            lock (_sync)
             {
-                if (!_channel.Writer.TryWrite(prioritizedEnvelope))
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(BoundedPriorityMailbox), "Mailbox has been disposed.");
+
+                accepted = true;
+                if (_queue.Count >= _capacity)
                 {
-                    throw new MailboxFullException(
-                        ActorId,
-                        _capacity,
-                        GetSize(),
-                        $"Mailbox is full for actor {ActorId} with Fail policy. Capacity: {_capacity}, Current: {GetSize()}");
+                    switch (_overflowPolicy)
+                    {
+                        case MailboxOverflowPolicy.Fail:
+                            throw new MailboxFullException(
+                                ActorId,
+                                _capacity,
+                                _queue.Count,
+                                $"Mailbox is full for actor {ActorId} with Fail policy. Capacity: {_capacity}, Current: {_queue.Count}");
+
+                        case MailboxOverflowPolicy.DropOldest:
+                            EvictOldestLowestPriority();
+                            break;
+
+                        default:
+                            // DropNewest (and unknown policies): reject the incoming message
+                            // Wait never reaches here because it holds a free slot
+                            Interlocked.Increment(ref _droppedMessageCount);
+                            accepted = false;
+                            break;
+                    }
                 }
+
+                if (accepted)
+                {
+                    _queue.Enqueue(envelope, (envelope.Message.Priority, _nextSequence++));
+                }
+
+                size = _queue.Count;
             }
-            else
-            {
-                await _channel.Writer.WriteAsync(prioritizedEnvelope);
-            }
+
+            if (!accepted)
+                return false;
 
             // Check if we've crossed the high watermark threshold and issue warning if needed
-            var currentLoadFactor = GetLoadFactor();
-            if (currentLoadFactor >= _highWatermarkThreshold / PercentageDivisor && GetSize() > EmptyMailboxSize)
+            var currentLoadFactor = (double)size / _capacity;
+            if (currentLoadFactor >= _highWatermarkThreshold / PercentageDivisor && size > EmptyMailboxSize)
             {
                 _logger?.LogWarning(
                     "Priority mailbox for actor {ActorId} has reached high watermark: {CurrentLoadPercent}% full (threshold: {Threshold}%)",
@@ -453,17 +480,17 @@ public class BoundedPriorityMailbox : IMailbox
 
             return true;
         }
-        catch (ChannelClosedException)
-        {
-            throw new ObjectDisposedException(nameof(BoundedPriorityMailbox), "Mailbox has been disposed.");
-        }
         catch (MailboxFullException)
         {
             throw; // Re-throw MailboxFullException for Fail policy
         }
-        catch (Exception ex) when (ex is not MailboxFullException)
+        catch (ObjectDisposedException)
         {
-            _droppedMessageCount++;
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _droppedMessageCount);
             _logger?.LogError(ex, "Failed to enqueue message to priority mailbox for actor {ActorId}", ActorId);
             return false;
         }
@@ -474,47 +501,91 @@ public class BoundedPriorityMailbox : IMailbox
     /// </summary>
     /// <returns>
     /// A task that represents the asynchronous dequeue operation.
-    /// Returns the dequeued envelope, or null if the mailbox is empty.
+    /// Returns the highest-priority envelope (oldest first among equal priorities), or null if the mailbox is empty.
     /// </returns>
     public async Task<Envelope?> DequeueAsync()
     {
         if (_disposed)
             throw new ObjectDisposedException(nameof(BoundedPriorityMailbox));
 
-        try
+        Envelope? envelope = null;
+        lock (_sync)
         {
-            if (_channel.Reader.TryRead(out var prioritizedEnvelope))
+            if (_queue.Count > 0)
             {
-                // Reset high watermark warning if load has dropped below threshold
-                var currentLoadFactor = GetLoadFactor();
-                if (currentLoadFactor < _highWatermarkThreshold / PercentageDivisor)
-                {
-                    // Note: We can't easily track state here, so warnings may re-occur
-                    // This is acceptable as it's just a diagnostic
-                }
-
-                return prioritizedEnvelope.Envelope;
+                envelope = _queue.Dequeue();
             }
+        }
 
-            return null;
-        }
-        catch (ChannelClosedException)
+        if (envelope != null && _overflowPolicy == MailboxOverflowPolicy.Wait)
         {
-            throw new ObjectDisposedException(nameof(BoundedPriorityMailbox), "Mailbox has been disposed.");
+            _freeSlots.Release();
         }
+
+        return envelope;
     }
 
     /// <summary>
     /// Gets the number of messages currently in this priority mailbox.
     /// </summary>
     /// <returns>The number of messages in the mailbox.</returns>
-    public int GetSize() => _channel.Reader.Count;
+    public int GetSize()
+    {
+        lock (_sync)
+        {
+            return _queue.Count;
+        }
+    }
 
     /// <summary>
     /// Gets the load factor of this priority mailbox as a value between 0 and 1.
     /// </summary>
     /// <returns>The load factor (0 = empty, 1 = full).</returns>
     public double GetLoadFactor() => (double)GetSize() / _capacity;
+
+    /// <summary>
+    /// Waits until a slot is free so that a message can be accepted under the Wait policy.
+    /// </summary>
+    /// <returns>A task that completes once a slot has been reserved.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if the mailbox is disposed while waiting.</exception>
+    private async Task WaitForFreeSlotAsync()
+    {
+        try
+        {
+            await _freeSlots.WaitAsync(_disposeCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new ObjectDisposedException(nameof(BoundedPriorityMailbox), "Mailbox has been disposed.");
+        }
+    }
+
+    /// <summary>
+    /// Removes the oldest message among those with the lowest priority. Must be called while holding <c>_sync</c>
+    /// on a full mailbox.
+    /// </summary>
+    private void EvictOldestLowestPriority()
+    {
+        var victim = default((int Priority, long Sequence));
+        var found = false;
+        foreach (var item in _queue.UnorderedItems)
+        {
+            var key = item.Priority;
+            if (!found || key.Priority < victim.Priority
+                || (key.Priority == victim.Priority && key.Sequence < victim.Sequence))
+            {
+                victim = key;
+                found = true;
+            }
+        }
+
+        // PriorityQueue has no removal, so rebuild the heap without the evicted entry
+        var survivors = _queue.UnorderedItems
+            .Where(item => item.Priority.Sequence != victim.Sequence)
+            .ToList();
+        _queue = new PriorityQueue<Envelope, (int Priority, long Sequence)>(survivors, DequeueOrder);
+        Interlocked.Increment(ref _droppedMessageCount);
+    }
 
     /// <summary>
     /// Disposes the mailbox and releases all resources.
@@ -526,7 +597,8 @@ public class BoundedPriorityMailbox : IMailbox
     }
 
     /// <summary>
-    /// Disposes the managed resources used by the mailbox.
+    /// Disposes the managed resources used by the mailbox. Discards queued messages and wakes producers
+    /// blocked by the Wait policy, which then throw <see cref="ObjectDisposedException"/>.
     /// </summary>
     /// <param name="disposing">True if called from Dispose, false if called from finalizer.</param>
     protected virtual void Dispose(bool disposing)
@@ -535,8 +607,13 @@ public class BoundedPriorityMailbox : IMailbox
         {
             if (disposing)
             {
-                _channel.Writer.Complete();
-                _channel.Reader.TryRead(out _); // Drain the channel
+                lock (_sync)
+                {
+                    _disposed = true;
+                    _queue.Clear();
+                }
+
+                _disposeCts.Cancel();
             }
 
             _disposed = true;
@@ -549,47 +626,5 @@ public class BoundedPriorityMailbox : IMailbox
     ~BoundedPriorityMailbox()
     {
         Dispose(false);
-    }
-}
-
-/// <summary>
-/// Wrapper class to hold an envelope with its priority for priority mailboxes.
-/// </summary>
-internal class PrioritizedEnvelope : IComparable<PrioritizedEnvelope>
-{
-    /// <summary>The comparison result meaning this envelope sorts after a null envelope.</summary>
-    private const int SortsAfterNull = 1;
-
-    /// <summary>
-    /// Gets the wrapped message envelope.
-    /// </summary>
-    public Envelope Envelope { get; }
-
-    /// <summary>
-    /// Gets the priority of the wrapped envelope. Higher values are dequeued first.
-    /// </summary>
-    public int Priority { get; }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="PrioritizedEnvelope"/> class.
-    /// </summary>
-    /// <param name="envelope">The message envelope to wrap.</param>
-    /// <param name="priority">The priority of the envelope.</param>
-    public PrioritizedEnvelope(Envelope envelope, int priority)
-    {
-        Envelope = envelope;
-        Priority = priority;
-    }
-
-    /// <summary>
-    /// Compares this envelope with another by priority, so that higher priorities sort first.
-    /// </summary>
-    /// <param name="other">The envelope to compare with.</param>
-    /// <returns>A negative value, zero, or a positive value, following the <see cref="IComparable{T}"/> contract.</returns>
-    public int CompareTo(PrioritizedEnvelope? other)
-    {
-        if (other == null) return SortsAfterNull;
-        // Higher priority values come first (lower numerical value in priority queue)
-        return other.Priority.CompareTo(Priority);
     }
 }
