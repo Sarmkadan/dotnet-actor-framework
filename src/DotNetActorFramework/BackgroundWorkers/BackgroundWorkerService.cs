@@ -4,6 +4,8 @@
 // =============================================================================
 
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DotNetActorFramework.BackgroundWorkers;
 
@@ -43,11 +45,35 @@ public interface IBackgroundWorker
 /// Service that manages and executes background workers.
 /// Handles scheduling, error handling, and lifecycle management.
 /// </summary>
-public class BackgroundWorkerService : IDisposable
+public class BackgroundWorkerService : IAsyncDisposable, IDisposable
 {
+    private static readonly TimeSpan DisposeTimeout = TimeSpan.FromSeconds(10);
+
     private readonly ConcurrentDictionary<string, WorkerTask> _workers = [];
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _cancellationSources = [];
+    private readonly ILogger<BackgroundWorkerService> _logger;
     private bool _isRunning = false;
+    private int _disposed;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="BackgroundWorkerService"/> class without logging.
+    /// </summary>
+    public BackgroundWorkerService()
+        : this(null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="BackgroundWorkerService"/> class.
+    /// </summary>
+    /// <param name="logger">
+    /// Receives worker start, stop and execution errors. When <c>null</c>, errors are not logged but are still
+    /// counted and exposed through <see cref="WorkerStatus.LastError"/>.
+    /// </param>
+    public BackgroundWorkerService(ILogger<BackgroundWorkerService>? logger)
+    {
+        _logger = logger ?? NullLogger<BackgroundWorkerService>.Instance;
+    }
 
     /// <summary>
     /// Registers a background worker.
@@ -98,7 +124,7 @@ public class BackgroundWorkerService : IDisposable
             catch (Exception ex)
             {
                 // Log error but continue starting other workers
-                System.Diagnostics.Debug.WriteLine($"Error starting worker {kvp.Key}: {ex.Message}");
+                _logger.LogError(ex, "Failed to start background worker {WorkerId}.", kvp.Key);
             }
         }
     }
@@ -136,7 +162,7 @@ public class BackgroundWorkerService : IDisposable
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error stopping worker {kvp.Key}: {ex.Message}");
+                _logger.LogError(ex, "Failed to stop background worker {WorkerId}.", kvp.Key);
             }
         }
 
@@ -182,8 +208,7 @@ public class BackgroundWorkerService : IDisposable
             {
                 await worker.ExecuteAsync(ct);
                 workerTask.LastExecutedAt = DateTime.UtcNow;
-                workerTask.ExecutionCount++;
-                workerTask.LastError = null;
+                workerTask.RecordSuccess();
 
                 await Task.Delay(worker.Interval, ct);
             }
@@ -194,9 +219,13 @@ public class BackgroundWorkerService : IDisposable
             }
             catch (Exception ex)
             {
-                workerTask.ErrorCount++;
-                workerTask.LastError = ex.Message;
-                System.Diagnostics.Debug.WriteLine($"Worker {workerId} error: {ex.Message}");
+                // Log before recording, so anyone observing ErrorCount also sees the log entry.
+                _logger.LogError(
+                    ex,
+                    "Background worker {WorkerId} failed; retrying after {Interval}.",
+                    workerId,
+                    worker.Interval);
+                workerTask.RecordError(ex.Message);
 
                 // Wait before retry
                 try { await Task.Delay(worker.Interval, ct); }
@@ -208,29 +237,77 @@ public class BackgroundWorkerService : IDisposable
     }
 
     /// <summary>
-    /// Stops all workers (waiting up to 10 seconds) and disposes their cancellation sources.
+    /// Best-effort synchronous fallback for hosts that cannot await <see cref="DisposeAsync"/>.
     /// </summary>
+    /// <remarks>
+    /// Never blocks the calling thread. Cancels every worker and starts <see cref="StopAsync"/> in the background,
+    /// so <see cref="IBackgroundWorker.OnStopAsync"/> may run after this method returns. Prefer
+    /// <see cref="DisposeAsync"/>, which waits for the workers to stop.
+    /// </remarks>
     public void Dispose()
     {
-        StopAsync().Wait(TimeSpan.FromSeconds(10));
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         foreach (var cts in _cancellationSources.Values)
-            cts?.Dispose();
+            cts.Cancel();
+
+        _ = StopAsync();
+    }
+
+    /// <summary>
+    /// Stops all workers, awaiting their completion for up to 10 seconds.
+    /// </summary>
+    /// <remarks>
+    /// If the workers do not stop within the timeout, a warning is logged and the method returns while they
+    /// finish in the background.
+    /// </remarks>
+    /// <returns>A task that completes when the workers have stopped or the timeout has elapsed.</returns>
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        try
+        {
+            await StopAsync().WaitAsync(DisposeTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning("Background workers did not stop within {Timeout}.", DisposeTimeout);
+        }
     }
 
     private class WorkerTask
     {
+        private long _executionCount;
+        private long _errorCount;
+        private string? _lastError;
+
         public IBackgroundWorker Worker { get; }
         public Task? Task { get; set; }
         public DateTime? LastExecutedAt { get; set; }
-        public long ExecutionCount { get; set; }
-        public long ErrorCount { get; set; }
-        public string? LastError { get; set; }
+        public long ExecutionCount => Interlocked.Read(ref _executionCount);
+        public long ErrorCount => Interlocked.Read(ref _errorCount);
+        public string? LastError => Volatile.Read(ref _lastError);
 
         public WorkerTask(IBackgroundWorker worker)
         {
             ArgumentNullException.ThrowIfNull(worker);
 
             Worker = worker;
+        }
+
+        public void RecordSuccess()
+        {
+            Interlocked.Increment(ref _executionCount);
+            Volatile.Write(ref _lastError, null);
+        }
+
+        public void RecordError(string message)
+        {
+            Interlocked.Increment(ref _errorCount);
+            Volatile.Write(ref _lastError, message);
         }
     }
 }
