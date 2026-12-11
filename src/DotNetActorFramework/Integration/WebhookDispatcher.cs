@@ -3,9 +3,14 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using DotNetActorFramework.Events;
 using DotNetActorFramework.Utilities;
+using Microsoft.Extensions.Logging;
 
 namespace DotNetActorFramework.Integration;
 
@@ -53,6 +58,14 @@ public class WebhookConfig
     public TimeSpan? RetryDelay { get; set; } = DefaultRetryDelay;
 
     /// <summary>
+    /// Shared secret for signing payloads. When set to a non-empty value, each request carries an
+    /// <c>X-Webhook-Signature</c> header (<c>sha256=</c> plus the lowercase hex HMAC-SHA256 of the exact
+    /// body bytes, keyed with the UTF-8 bytes of this value). When <see langword="null"/> or empty, no
+    /// signature headers are sent. Not included in <see cref="ToString"/>.
+    /// </summary>
+    public string? Secret { get; set; }
+
+    /// <summary>
     /// Returns a string representation of the webhook configuration.
     /// </summary>
     /// <returns>A formatted string containing the key configuration values.</returns>
@@ -73,14 +86,34 @@ public class WebhookDispatcher : IDisposable
 
     private readonly List<WebhookConfig> _webhooks = [];
     private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
+    private readonly ILogger<WebhookDispatcher>? _logger;
     private readonly object _lockObject = new();
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="WebhookDispatcher"/> class with its own <see cref="HttpClient"/>.
+    /// Initializes a new instance of the <see cref="WebhookDispatcher"/> class with its own <see cref="HttpClient"/>,
+    /// which is disposed together with the dispatcher.
     /// </summary>
     public WebhookDispatcher()
     {
         _httpClient = new HttpClient();
+        _ownsHttpClient = true;
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="WebhookDispatcher"/> class that sends requests through
+    /// <paramref name="httpClient"/>.
+    /// </summary>
+    /// <param name="httpClient">The client used to send webhook requests. It is not disposed by this dispatcher.</param>
+    /// <param name="logger">Optional logger that receives the final failure of each undelivered event. When <see langword="null"/>, failures are not logged.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="httpClient"/> is <see langword="null"/>.</exception>
+    public WebhookDispatcher(HttpClient httpClient, ILogger<WebhookDispatcher>? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(httpClient);
+
+        _httpClient = httpClient;
+        _ownsHttpClient = false;
+        _logger = logger;
     }
 
     /// <summary>
@@ -152,37 +185,84 @@ public class WebhookDispatcher : IDisposable
     {
         var maxRetries = config.MaxRetries ?? SingleAttempt;
         var retryDelay = config.RetryDelay ?? FallbackRetryDelay;
+        var attempts = 0;
+        string? failure = null;
 
-        for (int attempt = 1; attempt <= maxRetries; attempt++) // Only retry on 5xx/network errors
+        for (int attempt = 1; attempt <= maxRetries; attempt++)
         {
+            attempts = attempt;
             try
             {
                 var json = @event.ToJson();
-                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                var body = Encoding.UTF8.GetBytes(json);
+                using var request = BuildRequest(config, body);
 
-                using var response = await _httpClient.PostAsync(config.Url, content);
+                using var response = await _httpClient.SendAsync(request);
 
                 if (response.IsSuccessStatusCode)
                     return; // Success
 
-                if (attempt < maxRetries)
-                    await Task.Delay(retryDelay);
+                failure = $"HTTP {(int)response.StatusCode}";
+                if (!IsRetryableStatus(response.StatusCode))
+                    break;
+            }
+            catch (Exception ex) when (IsTransientException(ex))
+            {
+                failure = ex.GetType().Name;
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Webhook dispatch failed: {ex.Message}");
-
-                if (attempt < maxRetries)
-                    await Task.Delay(retryDelay);
+                failure = ex.GetType().Name;
+                break;
             }
+
+            if (attempt < maxRetries)
+                await Task.Delay(retryDelay);
+        }
+
+        if (failure != null)
+        {
+            _logger?.LogWarning(
+                "Webhook {WebhookId} delivery of event {EventId} failed after {Attempts} attempt(s): {Failure}",
+                config.Id, @event.EventId, attempts, failure);
         }
     }
 
+    private static HttpRequestMessage BuildRequest(WebhookConfig config, byte[] body)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, config.Url)
+        {
+            Content = new ByteArrayContent(body)
+        };
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = Encoding.UTF8.WebName };
+
+        if (!string.IsNullOrEmpty(config.Secret))
+        {
+            var signature = HMACSHA256.HashData(Encoding.UTF8.GetBytes(config.Secret), body);
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            request.Headers.Add("X-Webhook-Signature", "sha256=" + Convert.ToHexString(signature).ToLowerInvariant());
+            request.Headers.Add("X-Webhook-Timestamp", timestamp.ToString(CultureInfo.InvariantCulture));
+        }
+
+        return request;
+    }
+
+    // Retry only on server errors, request timeouts and rate limiting; other 4xx responses will not change on retry.
+    private static bool IsRetryableStatus(HttpStatusCode statusCode) =>
+        (int)statusCode >= 500
+        || statusCode == HttpStatusCode.RequestTimeout
+        || statusCode == HttpStatusCode.TooManyRequests;
+
+    // HttpClient reports its Timeout as TaskCanceledException; no cancellation token is passed here.
+    private static bool IsTransientException(Exception ex) =>
+        ex is HttpRequestException or TimeoutException or TaskCanceledException;
+
     /// <summary>
-    /// Releases the <see cref="HttpClient"/> used to send webhook requests.
+    /// Releases the <see cref="HttpClient"/> if this dispatcher created it. A client passed to the constructor is left open.
     /// </summary>
     public void Dispose()
     {
-        _httpClient?.Dispose();
+        if (_ownsHttpClient)
+            _httpClient.Dispose();
     }
 }
